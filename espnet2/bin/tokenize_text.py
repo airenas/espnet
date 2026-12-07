@@ -83,6 +83,7 @@ def tokenize(
     add_symbol: List[str],
     cleaner: Optional[str],
     g2p: Optional[str],
+    add_nonsplit_symbol: List[str],
 ):
 
     logging.basicConfig(
@@ -109,6 +110,7 @@ def tokenize(
         non_linguistic_symbols=non_linguistic_symbols,
         remove_non_linguistic_symbols=remove_non_linguistic_symbols,
         g2p_type=g2p,
+        add_nonsplit_symbol=add_nonsplit_symbol,
     )
 
     counter = Counter()
@@ -150,9 +152,11 @@ def tokenize(
             raise RuntimeError(f"vocabulary_size is too small: {vocabulary_size}")
         words_and_counts = words_and_counts[: vocabulary_size - len(add_symbol)]
 
-    # Parse the values of --add_symbol
-    for symbol_and_id in add_symbol:
-        # e.g symbol="<blank>:0"
+    # ======= write_vocabulary mode from here =======
+    # Parse the values of --add_symbol and --add_nonsplit_symbol
+    added_symbols = []
+    for symbol_and_id in add_symbol + add_nonsplit_symbol:
+    # e.g symbol="<blank>:0"
         try:
             symbol, idx = symbol_and_id.split(":")
             idx = int(idx)
