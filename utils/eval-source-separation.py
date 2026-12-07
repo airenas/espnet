@@ -8,13 +8,13 @@ import subprocess
 import sys
 import warnings
 from collections import OrderedDict
-from distutils.util import strtobool
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import museval
 import numpy as np
 import soundfile
+from distutils.util import strtobool
 from pystoi.stoi import stoi
 
 from espnet2.legacy.utils.cli_utils import get_commandline_args
@@ -358,7 +358,7 @@ def main():
         # 4. Evaluates
         for evaltype in args.evaltypes:
             if evaltype == "SDR":
-                (sdr, isr, sir, sar, perm) = museval.metrics.bss_eval(
+                sdr, isr, sir, sar, perm = museval.metrics.bss_eval(
                     ref_signals,
                     enh_signals,
                     window=np.inf,

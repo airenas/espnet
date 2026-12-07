@@ -3,20 +3,21 @@ import math
 from abc import ABC
 
 import torch
-from packaging.version import parse as V
-from torch_complex.tensor import ComplexTensor
 
 from espnet2.enh.loss.criterions.abs_loss import AbsEnhLoss
 from espnet2.layers.stft import Stft
 
+# One try per package: bundled, whichever is absent disables both losses, and
+# the message then names the extra rather than the package that is missing.
 try:
     import ci_sdr
-    import fast_bss_eval
 except ImportError:
     ci_sdr = None
-    fast_bss_eval = None
 
-is_torch_1_9_plus = V(torch.__version__) >= V("1.9.0")
+try:
+    import fast_bss_eval
+except ImportError:
+    fast_bss_eval = None
 
 
 class TimeDomainLoss(AbsEnhLoss, ABC):
@@ -99,7 +100,7 @@ class CISDRLoss(TimeDomainLoss):
             is_dereverb_loss=is_dereverb_loss,
         )
         if ci_sdr is None:
-            raise RuntimeError("Please install espnet with `pip install espnet[enh]`")
+            raise RuntimeError("ci_sdr is not installed: pip install espnet[enh]")
 
         self.filter_length = filter_length
 
@@ -189,7 +190,9 @@ class SDRLoss(TimeDomainLoss):
             is_dereverb_loss=is_dereverb_loss,
         )
         if fast_bss_eval is None:
-            raise RuntimeError("Please install espnet with `pip install espnet[enh]`")
+            raise RuntimeError(
+                "fast_bss_eval is not installed: pip install espnet[enh]"
+            )
 
         self.filter_length = filter_length
         self.use_cg_iter = use_cg_iter
@@ -257,7 +260,9 @@ class SISNRLoss(TimeDomainLoss):
             is_dereverb_loss=is_dereverb_loss,
         )
         if fast_bss_eval is None:
-            raise RuntimeError("Please install espnet with `pip install espnet[enh]`")
+            raise RuntimeError(
+                "fast_bss_eval is not installed: pip install espnet[enh]"
+            )
 
         self.clamp_db = clamp_db
         self.zero_mean = zero_mean
@@ -447,12 +452,8 @@ class MultiResL1SpecLoss(TimeDomainLoss):
         return "l1_timedomain+magspec_loss"
 
     def get_magnitude(self, stft, eps=1e-06):
-        if is_torch_1_9_plus:
-            stft = torch.complex(stft[..., 0], stft[..., 1])
-            return stft.abs()
-        else:
-            stft = ComplexTensor(stft[..., 0], stft[..., 1])
-            return (stft.real.pow(2) + stft.imag.pow(2) + eps).sqrt()
+        stft = torch.complex(stft[..., 0], stft[..., 1])
+        return stft.abs()
 
     @torch.amp.autocast("cuda", enabled=False)
     def forward(

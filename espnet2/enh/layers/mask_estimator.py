@@ -2,15 +2,12 @@ from typing import Tuple, Union
 
 import numpy as np
 import torch
-from packaging.version import parse as V
 from torch.nn import functional as F
 from torch_complex.tensor import ComplexTensor
 
 from espnet2.enh.layers.complex_utils import is_complex
 from espnet2.legacy.nets.pytorch_backend.nets_utils import make_pad_mask
 from espnet2.legacy.nets.pytorch_backend.rnn.encoders import RNN, RNNP
-
-is_torch_1_9_plus = V(torch.__version__) >= V("1.9.0")
 
 
 class MaskEstimator(torch.nn.Module):
@@ -20,7 +17,7 @@ class MaskEstimator(torch.nn.Module):
         super().__init__()
         subsample = np.ones(layers + 1, dtype=np.int64)
 
-        typ = type.lstrip("vgg").rstrip("p")
+        typ = type.removeprefix("vgg").removesuffix("p")
         if type[-1] == "p":
             self.brnn = RNNP(idim, layers, units, projs, subsample, dropout, typ=typ)
         else:

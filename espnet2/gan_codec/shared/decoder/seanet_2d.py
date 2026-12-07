@@ -119,8 +119,8 @@ class SConvTranspose2d(nn.Module):
         # would be removed at the very end, when keeping only the right length
         # for the output, as removing it here would require also passing the
         # length at the matching layer in the encoder.
-        (freq_out_pad_left, freq_out_pad_right) = self.out_padding[0]
-        (time_out_pad_left, time_out_pad_right) = self.out_padding[1]
+        freq_out_pad_left, freq_out_pad_right = self.out_padding[0]
+        time_out_pad_left, time_out_pad_right = self.out_padding[1]
         if self.causal:
             # Trim the padding on the right according to the specified ratio
             # if trim_right_ratio = 1.0, trim everything from right
@@ -316,7 +316,7 @@ class SEANetDecoder2d(nn.Module):
         lstm: int = 2,
         trim_right_ratio: float = 1.0,
         res_seq=True,
-        last_out_padding: List[Union[int, int]] = [(0, 1), (0, 0)],
+        last_out_padding: List[Tuple[int, int]] = [(0, 1), (0, 0)],
         tr_conv_group_ratio: int = -1,
         conv_group_ratio: int = -1,
     ):

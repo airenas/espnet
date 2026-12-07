@@ -1,12 +1,10 @@
 import argparse
 import logging
-from contextlib import contextmanager
 from typing import Dict, Optional, Tuple
 
-import editdistance
 import torch
 import torch.nn.functional as F
-from packaging.version import parse as V
+from torch.amp import autocast
 from typeguard import typechecked
 
 from espnet2.asr.frontend.abs_frontend import AbsFrontend
@@ -19,15 +17,6 @@ from espnet2.uasr.generator.abs_generator import AbsGenerator
 from espnet2.uasr.loss.abs_loss import AbsUASRLoss
 from espnet2.uasr.segmenter.abs_segmenter import AbsSegmenter
 from espnet2.utils.types import str2bool
-
-if V(torch.__version__) >= V("1.6.0"):
-    from torch.cuda.amp import autocast
-else:
-    # Nothing to do if torch<1.6.0
-    @contextmanager
-    def autocast(enabled=True):
-        yield
-
 
 try:
     import kenlm  # for CI import
@@ -228,6 +217,8 @@ class ESPnetUASRModel(AbsESPnetModel):
 
                 ref_ids = ref_ids[ref_ids != self.pad]
                 ref_ids_list = ref_ids.tolist()
+                import editdistance  # [asr] extra; training-time metric
+
                 num_errors = editdistance.eval(hyp_ids_nosil_list, ref_ids_list)
                 batch_num_errors += num_errors
 
@@ -407,7 +398,7 @@ class ESPnetUASRModel(AbsESPnetModel):
     def encode(
         self, speech: torch.Tensor, speech_lengths: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        with autocast(False):
+        with autocast("cuda", enabled=False):
             # 1. Extract feats
             feats, feats_lengths = self._extract_feats(speech, speech_lengths)
         padding_mask = make_pad_mask(feats_lengths).to(feats.device)

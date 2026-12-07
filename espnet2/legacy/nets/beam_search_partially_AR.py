@@ -14,12 +14,8 @@ import logging
 from typing import Any, Dict, List, NamedTuple, Tuple, Union
 
 import torch
-from packaging.version import parse as V
 
 from espnet2.legacy.nets.batch_beam_search import BatchBeamSearch, BatchHypothesis
-from espnet2.legacy.nets.e2e_asr_common import end_detect
-
-is_torch_1_9_plus = V(torch.__version__) >= V("1.9.0")
 
 
 class Hypothesis(NamedTuple):
@@ -236,7 +232,7 @@ class PartiallyARBeamSearch(BatchBeamSearch):
             running_hyps = self.post_process(i, maxlen, best, ended_hyps)
 
             # end detection
-            if end_detect([h.asdict() for eh in ended_hyps for h in eh], i):
+            if self.end_detected([h for eh in ended_hyps for h in eh], i):
                 logging.info(f"end detected at {i}")
                 break
             if len(running_hyps) == 0:
@@ -279,10 +275,7 @@ class PartiallyARBeamSearch(BatchBeamSearch):
         # Because of the flatten above, `top_ids` is organized as:
         # [hyp1 * V + token1, hyp2 * V + token2, ..., hypK * V + tokenK],
         # where V is `self.n_vocab` and K is `self.beam_size`
-        if is_torch_1_9_plus:
-            prev_hyp_ids = torch.div(top_ids, self.n_vocab, rounding_mode="trunc")
-        else:
-            prev_hyp_ids = top_ids // self.n_vocab
+        prev_hyp_ids = torch.div(top_ids, self.n_vocab, rounding_mode="trunc")
         new_token_ids = top_ids % self.n_vocab
 
         return prev_hyp_ids, new_token_ids  # (n_mask, n_beam)

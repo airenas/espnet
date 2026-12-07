@@ -13,19 +13,21 @@ from espnet2.diar.espnet_model import ESPnetDiarizationModel
 from espnet2.enh.espnet_enh_s2t_model import ESPnetEnhS2TModel
 from espnet2.enh.espnet_model import ESPnetEnhancementModel
 from espnet2.tasks.abs_task import AbsTask
-from espnet2.tasks.asr import ASRTask
+from espnet2.tasks.asr import (
+    ASRTask,
+    frontend_choices,
+    normalize_choices,
+    specaug_choices,
+)
 from espnet2.tasks.asr import decoder_choices as asr_decoder_choices_
 from espnet2.tasks.asr import encoder_choices as asr_encoder_choices_
-from espnet2.tasks.asr import frontend_choices, normalize_choices
 from espnet2.tasks.asr import postencoder_choices as asr_postencoder_choices_
 from espnet2.tasks.asr import preencoder_choices as asr_preencoder_choices_
-from espnet2.tasks.asr import specaug_choices
-from espnet2.tasks.diar import DiarizationTask
+from espnet2.tasks.diar import DiarizationTask, label_aggregator_choices
 from espnet2.tasks.diar import attractor_choices as diar_attractor_choices_
 from espnet2.tasks.diar import decoder_choices as diar_decoder_choices_
 from espnet2.tasks.diar import encoder_choices as diar_encoder_choices_
 from espnet2.tasks.diar import frontend_choices as diar_front_end_choices_
-from espnet2.tasks.diar import label_aggregator_choices
 from espnet2.tasks.diar import normalize_choices as diar_normalize_choices_
 from espnet2.tasks.diar import specaug_choices as diar_specaug_choices_
 from espnet2.tasks.enh import EnhancementTask
@@ -250,7 +252,7 @@ class EnhS2TTask(AbsTask):
 
     @classmethod
     def add_task_arguments(cls, parser: argparse.ArgumentParser):
-        group = parser.add_argument_group(description="Task related")
+        group = parser.add_argument_group("Task related")
 
         group.add_argument(
             "--token_list",
@@ -364,7 +366,7 @@ class EnhS2TTask(AbsTask):
             help="The keyword arguments for model class.",
         )
 
-        group = parser.add_argument_group(description="Preprocess related")
+        group = parser.add_argument_group("Preprocess related")
         group.add_argument(
             "--use_preprocessor",
             type=str2bool,

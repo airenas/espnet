@@ -10,17 +10,24 @@ AISHELL2=
 AISHELL3=downloads
 AISHELL4=downloads
 ALFFA=downloads
+ALIMEETING= # Path holding AliMeeting Eval_Ali/ and Test_Ali/ or their .tar.gz (OpenSLR SLR119)
 ALLSSTAR_ENG=downloads
 AMERICASNLP22=downloads
+AMI_DIAR_SETUP= # BUT AMI diarization setup (GitHub BUTSpeechFIT/AMI-diarization-setup); cloned into downloads/ when empty
 AN4=downloads
 ASVTutorial=espnet_tutorial_asvspoof
 APHASIABANK=
 AR_SC=
 AUDIOSET=downloads
+AVA_SPEECH= # AVA-Speech: ava_speech_labels_v1.csv and audio/<id>.flac (15:00-30:00 of each movie, 16 kHz)
+EARNINGS21= # Path to earnings21/ of revdotcom/speech-datasets (media/*.mp3, rttms/)
+TEN_VAD= # TEN VAD testset directory (*.wav and *.scv)
+VGGSOUND=  # local path to VGGSound; the recipe does not download it automatically
 ASVSpoof_CMD=
 BIBLETTS=downloads
 CORAAL=downloads
 COVOST2=
+DAILYTALK=downloads/dailytalk
 DIRHA_ENGLISH_PHDEV=
 DIRHA_WSJ=
 DIRHA_WSJ_PROCESSED="${PWD}/data/local/dirha_wsj_processed"  # Output file path
@@ -30,6 +37,7 @@ DNS3=
 DNS4=downloads
 DSING=downloads
 ESC50=
+VOXCONVERSE= # VoxConverse: audio zips or dirs (voxconverse_{dev,test}_wav) and the joonson/voxconverse repo (dev/, test/ RTTMs)
 WSJ0=
 WSJ1=
 WSJ0_2MIX= # Path to wsj0_mix directory
@@ -42,8 +50,13 @@ CHIME1=
 CHIME2_WSJ0=
 CHIME2_GRID=
 CHIME3=
+CHIME3_BACKGROUND= # CHiME-3 background noise (HF chimechallenge/chime3-background-noise)
 CHIME4=
 CHIME5= # Path to CHiME5/audio directory
+CHIME6= # Path to CHiME-6 (OpenSLR SLR150) root: transcriptions/ and the audio tree
+DIPCO= # Path to DiPCo root: transcriptions/ and audio/
+ICSI= # Path to ICSI: speech/<meeting>/*.sph and ICSI_core_NXT.zip
+NOTSOFAR1= # Path to NOTSOFAR-1: benchmark-datasets/
 CSJDATATOP=
 CSJVER=dvd  ## Set your CSJ format (dvd or usb).
             ## Usage    :
@@ -72,9 +85,11 @@ FREESOUND=
 MELD=downloads
 SLURP=
 SLURP_S= # Output file path
+SINHALA=
 LIBRITRANS_S= # Output file path
 VOICES=downloads
 MAGICDATA=downloads
+MAGICDATA_RAMC=downloads
 MEDIASPEECH=downloads
 MINI_LIBRISPEECH=downloads
 MISP2021=
@@ -103,6 +118,7 @@ KISING=downloads
 KSC=downloads
 KSS=
 QASR_TTS=downloads
+SEOUL_CORPUS= # dir with sound.tgz + label.tgz, or unpacked sound/ + label/
 SNIPS= # smart-light-en-closed-field data path
 SPGISPEECH=
 SPEECH_PROMPT_v2=
@@ -111,6 +127,7 @@ SWBD=
 FISHER_CALLHOME_SPANISH=
 SWBD_NXT=
 THCHS30=downloads
+THORSTEN=downloads
 TIMIT=
 TSUKUYOMI=downloads
 VOXFORGE=downloads
@@ -193,11 +210,16 @@ MALAYALAM=downloads
 ST_CMDS=downloads
 MS_INDIC_IS18=
 MARATHI=downloads
+KANNADA=downloads
+TAMIL=downloads
 MLS=downloads
+MULTIMED_ST=downloads
 VOXPOPULI=downloads
 HARPERVALLEY=downloads
+HEROICO=downloads
 TALROMUR=downloads
 TALROMUR2=downloads
+TAL_ZH_ADULT_TEACH=downloads
 DCASE=
 TEDX_SPANISH=downloads
 IAM=downloads
@@ -230,6 +252,10 @@ CLOTHO_CHATGPT_MIXUP=
 EDACC=downloads
 IPAPACK_PLUS=downloads
 GALAXY=
+EMILIA=downloads
+EARS=  # local path to EARS (48 kHz studio speech)
+VCTK_DEMAND=  # local path to VoiceBank+DEMAND (its clean speech)
+WHAM_NOISE=  # local path to the WHAM! noise corpus
 
 
 # For only CMU TIR environment
@@ -269,6 +295,7 @@ if [[ "$(hostname)" == tir* ]]; then
     AISHELL=/projects/tir5/data/speech_corpora/Aishell
     LIBRISPEECH=/projects/tir5/data/speech_corpora/LibriSpeech
     SLURP=/projects/tir5/data/speech_corpora/SLURP
+    EMILIA=
 fi
 
 # For only JHU environment
@@ -378,5 +405,6 @@ if [[ "$(hostname -d)" == clsp.jhu.edu ]]; then
     TOTONAC=downloads
     GOOGLEI18N=downloads
     MALAYALAM=
+    EMILIA=
 
 fi

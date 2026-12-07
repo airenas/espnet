@@ -4,7 +4,6 @@ import argparse
 import dataclasses
 import logging
 import time
-from contextlib import contextmanager
 from dataclasses import is_dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -14,7 +13,12 @@ import numpy as np
 import torch
 import torch.nn
 import torch.optim
-from packaging.version import parse as V
+from torch.amp import autocast
+
+try:
+    from torch.amp import GradScaler
+except ImportError:
+    from torch.cuda.amp import GradScaler
 from typeguard import typechecked
 
 from espnet2.iterators.abs_iter_factory import AbsIterFactory
@@ -29,6 +33,7 @@ from espnet2.schedulers.abs_scheduler import (
 from espnet2.torch_utils.add_gradient_noise import add_gradient_noise
 from espnet2.torch_utils.device_funcs import to_device
 from espnet2.torch_utils.recursive_op import recursive_average
+from espnet2.torch_utils.safe_torch_load import safe_torch_load
 from espnet2.torch_utils.set_all_random_seed import set_all_random_seed
 from espnet2.train.abs_espnet_model import AbsESPnetModel
 from espnet2.train.distributed_utils import DistributedOption
@@ -40,22 +45,9 @@ if torch.distributed.is_available():
     from torch.distributed import ReduceOp
 
 autocast_args = dict()
-if V(torch.__version__) >= V("1.6.0"):
-    from torch.cuda.amp import GradScaler, autocast
 
-    if (
-        V(torch.__version__) >= V("1.10.0")
-        and torch.cuda.is_available()
-        and torch.cuda.is_bf16_supported()
-    ):
-        autocast_args = dict(dtype=torch.bfloat16)
-else:
-    # Nothing to do if torch<1.6.0
-    @contextmanager
-    def autocast(enabled=True):
-        yield
-
-    GradScaler = None
+if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+    autocast_args = dict(dtype=torch.bfloat16)
 
 try:
     import fairscale
@@ -156,10 +148,9 @@ class Trainer:
         ngpu: int = 0,
         strict: bool = True,
     ):
-        states = torch.load(
+        states = safe_torch_load(
             checkpoint,
             map_location=f"cuda:{torch.cuda.current_device()}" if ngpu > 0 else "cpu",
-            weights_only=False,
         )
         model.load_state_dict(states["model"], strict=strict)
         reporter.load_state_dict(states["reporter"])
@@ -205,10 +196,6 @@ class Trainer:
         output_dir = Path(trainer_options.output_dir)
         reporter = Reporter()
         if trainer_options.use_amp:
-            if V(torch.__version__) < V("1.6.0"):
-                raise RuntimeError(
-                    "Require torch>=1.6.0 for  Automatic Mixed Precision"
-                )
             if trainer_options.sharded_ddp:
                 if fairscale is None:
                     raise RuntimeError(
@@ -248,6 +235,17 @@ class Trainer:
             logging.warning(
                 f"The training has already reached at max_epoch: {start_epoch}"
             )
+        elif (
+            start_epoch > 1
+            and trainer_options.patience is not None
+            and reporter.has(*trainer_options.early_stopping_criterion[:2])
+            and reporter.check_early_stopping(
+                trainer_options.patience, *trainer_options.early_stopping_criterion
+            )
+        ):
+            # The resumed training was already stopped early. Skip the loop,
+            # otherwise one more epoch is trained before the check at its end.
+            start_epoch = trainer_options.max_epoch + 1
 
         if distributed_option.distributed:
             if trainer_options.sharded_ddp:
@@ -595,7 +593,9 @@ class Trainer:
 
             batch["utt_id"] = utt_id
 
-            batch = to_device(batch, "cuda" if ngpu > 0 else "cpu")
+            # The data loader pins its batches (pin_memory=ngpu > 0), so the copy
+            # runs asynchronously instead of holding the CPU until it is done.
+            batch = to_device(batch, "cuda" if ngpu > 0 else "cpu", non_blocking=True)
             if no_forward_run:
                 all_steps_are_invalid = False
                 continue
@@ -636,7 +636,8 @@ class Trainer:
                 del _model
 
             with autocast(
-                scaler is not None,
+                "cuda",
+                enabled=scaler is not None,
                 **autocast_args,
             ):
                 with reporter.measure_time("forward_time"):
@@ -694,9 +695,9 @@ class Trainer:
                     # automatically normalizes the gradient by world_size.
                     loss *= torch.distributed.get_world_size()
 
-                loss /= accum_grad
-
-            reporter.register(stats, weight)
+                # Not in place: the statistics usually hold loss.detach(), which
+                # shares its storage and would be reported divided by accum_grad.
+                loss = loss / accum_grad
 
             with reporter.measure_time("backward_time"):
                 if scaler is not None:
@@ -709,6 +710,10 @@ class Trainer:
                 else:
                     loss.backward()
             del loss
+
+            # Registered after backward() has been queued: reading tensor stats
+            # waits for the GPU, which would otherwise hold back the backward pass.
+            reporter.register(stats, weight)
 
             if iiter % accum_grad == 0:
                 if scaler is not None:
@@ -849,12 +854,15 @@ class Trainer:
 
             batch["utt_id"] = utt_id
 
-            batch = to_device(batch, "cuda" if ngpu > 0 else "cpu")
+            # The data loader pins its batches (pin_memory=ngpu > 0), so the copy
+            # runs asynchronously instead of holding the CPU until it is done.
+            batch = to_device(batch, "cuda" if ngpu > 0 else "cpu", non_blocking=True)
             if no_forward_run:
                 continue
 
             with autocast(
-                options.use_amp,
+                "cuda",
+                enabled=options.use_amp,
                 **autocast_args,
             ):
                 retval = model(**batch)

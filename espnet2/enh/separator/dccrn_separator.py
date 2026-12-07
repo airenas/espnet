@@ -4,7 +4,6 @@ from typing import Dict, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from packaging.version import parse as V
 from torch_complex.tensor import ComplexTensor
 
 from espnet2.enh.layers.complexnn import (
@@ -16,7 +15,6 @@ from espnet2.enh.layers.complexnn import (
 )
 from espnet2.enh.separator.abs_separator import AbsSeparator
 
-is_torch_1_9_plus = V(torch.__version__) >= V("1.9.0")
 EPS = torch.finfo(torch.double).eps
 
 
@@ -42,9 +40,9 @@ class DCCRNSeparator(AbsSeparator):
             input_dim (int): input dimension。
             num_spk (int, optional): number of speakers. Defaults to 1.
             rnn_layer (int, optional): number of lstm layers in the crn. Defaults to 2.
-            rnn_units (int, optional): rnn units. Defaults to 128.
+            rnn_units (int, optional): rnn units. Defaults to 256.
             masking_mode (str, optional): usage of the estimated mask. Defaults to "E".
-            use_clstm (bool, optional): whether use complex LSTM. Defaults to False.
+            use_clstm (bool, optional): whether use complex LSTM. Defaults to True.
             bidirectional (bool, optional): whether use BLSTM. Defaults to False.
             use_cbn (bool, optional): whether use complex BN. Defaults to False.
             kernel_size (int, optional): convolution kernel size. Defaults to 5.
@@ -301,7 +299,7 @@ class DCCRNSeparator(AbsSeparator):
             mask_imag = F.pad(mask_imag, [0, 0, 1, 0])
 
             # mask shape (B, T, F)
-            if is_torch_1_9_plus and self.use_builtin_complex:
+            if self.use_builtin_complex:
                 complex_mask = torch.complex(
                     mask_real.permute(0, 2, 1), mask_imag.permute(0, 2, 1)
                 )
@@ -360,7 +358,7 @@ class DCCRNSeparator(AbsSeparator):
                 real, imag = real * mask_real, imag * mask_imag
 
             # shape (B, F, T) --> (B, T, F)
-            if is_torch_1_9_plus and self.use_builtin_complex:
+            if self.use_builtin_complex:
                 masked.append(
                     torch.complex(real.permute(0, 2, 1), imag.permute(0, 2, 1))
                 )

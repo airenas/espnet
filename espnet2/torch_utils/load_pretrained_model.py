@@ -3,7 +3,8 @@ from typing import Any, Dict, Union
 
 import torch
 import torch.nn
-import torch.optim
+
+from espnet2.torch_utils.safe_torch_load import safe_torch_load
 
 
 def filter_state_dict(
@@ -96,7 +97,7 @@ def load_pretrained_model(
 
         obj = get_attr(model, dst_key)
 
-    src_state = torch.load(path, map_location=map_location, weights_only=False)
+    src_state = safe_torch_load(path, map_location=map_location)
     if "module" in src_state:
         src_state = src_state["module"]
 
@@ -110,6 +111,12 @@ def load_pretrained_model(
             for k, v in src_state.items()
             if k.startswith(src_key)
         }
+
+    # Modules that convert older state dicts (upgrade_state_dict) do so before
+    # the keys and shapes are compared.
+    for name, module in obj.named_modules():
+        if callable(getattr(module, "upgrade_state_dict", None)):
+            module.upgrade_state_dict(src_state, f"{name}." if name else "")
 
     dst_state = obj.state_dict()
     if ignore_init_mismatch:

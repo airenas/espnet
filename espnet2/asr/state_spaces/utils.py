@@ -1,6 +1,7 @@
 # This code is derived from https://github.com/HazyResearch/state-spaces
 
 """Utilities for dealing with collection objects (lists, dicts) and configs."""
+
 import functools
 from typing import Callable, Mapping, Sequence
 
@@ -113,7 +114,6 @@ def instantiate(registry, config, *args, partial=False, wrap=None, **kwargs):
 
 
 def get_class(registry, _name_):
-    breakpoint()
     return hydra.utils.get_class(path=registry[_name_])
 
 

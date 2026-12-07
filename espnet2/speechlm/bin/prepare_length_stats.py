@@ -51,8 +51,9 @@ def get_parser() -> argparse.ArgumentParser:
             parser.add_argument(
                 f"--{split}-{spec_type}-specifier",
                 type=str,
-                default="",
-                help=f"{spec_type.capitalize()} {split} data specifier. "
+                action="append",
+                default=[],
+                help=f"One {spec_type} {split} specifier; repeat for more datasets. "
                 f"Format: '{format_str}' (e.g., '{example}')",
             )
 
@@ -89,21 +90,33 @@ def worker(
 ):
     """Worker function to collect length statistics for a data shard."""
     # Create iterator with appropriate specifier
-    iterator = DataIteratorFactory(
-        unregistered_specifier=unregistered_spec,
-        registered_specifier=registered_spec,
-        rank=rank,
-        world_size=world_size,
-        shuffle=False,
-        sequential_load=True,
-        num_workers=0,
-        collate_fn=lambda x: x[0],
-    ).get_iterator()
+    try:
+        iterator = DataIteratorFactory(
+            unregistered_specifier=[unregistered_spec] if unregistered_spec else [],
+            registered_specifier=[registered_spec] if registered_spec else [],
+            rank=rank,
+            world_size=world_size,
+            shuffle=False,
+            sequential_load=True,
+            num_workers=0,
+            collate_fn=lambda x: x[0],
+        ).build_iter()
+    except ValueError as e:
+        logging.getLogger(__name__).warning(
+            f"Worker {rank}: Error building iterator, skipping shard: {e}"
+        )
+        return {}
 
     # Collect statistics for this shard
     stats = {}
     for key, data_dict in iterator:
+        key = tuple(key)
         stats[key] = preprocessor.find_length(key, data_dict)
+
+        if len(stats) % 1000 == 0:
+            logging.getLogger(__name__).info(
+                f"Worker {rank}: Processed {len(stats)} entries"
+            )
 
     return stats
 
@@ -186,17 +199,15 @@ def main():
     with open(args.train_config) as f:
         config = yaml.safe_load(f)
 
-    job_template = _all_job_types[config["job_type"]](config)
+    job_template = _all_job_types[config["job_type"]](config, is_train=True)
     preprocessor = job_template.build_preprocessor()
 
     # Collect all specifiers to process
     specifiers = []
     for split in ["train", "valid"]:
         for spec_type in ["unregistered", "registered"]:
-            spec_str = getattr(args, f"{split}_{spec_type}_specifier")
-            if spec_str:
-                for spec in spec_str.split():
-                    specifiers.append((spec_type, spec))
+            for spec in getattr(args, f"{split}_{spec_type}_specifier"):
+                specifiers.append((spec_type, spec))
 
     # Process each specifier
     for spec_type, specifier in specifiers:

@@ -3,12 +3,15 @@
 
 """Audio I/O implementation for discrete and continuous representations"""
 
+import copy
+import math
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 import joblib
 import numpy as np
 import torch
+import torchaudio
 
 from espnet2.speechlm.model.speechlm.multimodal_io.abs_io import AbsIO
 
@@ -177,6 +180,45 @@ class DiscreteAudioIO(AbsIO):
             self.codec_frame_shift = meta_info["frame_shift"]
             self.codec_frame_per_second = (
                 self.codec_sample_rate // self.codec_frame_shift
+            )
+
+        elif codec_choice == "Xcodec":
+            try:
+                from transformers import XcodecModel
+            except ImportError as e:
+                raise ImportError(f"Failed to import 'transformers': {e}")
+
+            # checkpoint for general audio is: hf-audio/xcodec-hubert-general
+            self.codec_model = XcodecModel.from_pretrained(codec_hf_model_tag)
+            # NOTE(Jinchuan): default SDPA attention may cause slow CuDNN planning.
+            # Use flash_attention_3 if available.
+            from transformers.utils import is_flash_attn_3_available
+
+            if is_flash_attn_3_available():
+                self.codec_model.semantic_model.config._attn_implementation = (
+                    "flash_attention_3"
+                )
+            self.codec_n_streams = min(
+                self.codec_model.config.num_quantizers, codec_max_token_per_frame
+            )
+            self.codec_vocab_size = [
+                self.codec_model.config.codebook_size
+            ] * self.codec_n_streams
+            self.codec_sample_rate = self.codec_model.config.sample_rate
+            self.codec_frame_shift = self.codec_model.config.hop_length
+            self.codec_frame_per_second = self.codec_model.config.frame_rate
+            bandwidth_per_quantizer = (
+                math.log2(self.codec_model.config.codebook_size)
+                * self.codec_frame_per_second
+                / 1000
+            )  # kbps
+            codec_bandwidth = bandwidth_per_quantizer * self.codec_n_streams
+
+            # Select the closest target bandwidth from available options
+            # Xcodec encode requires bandwidth to be in config.target_bandwidths
+            target_bandwidths = self.codec_model.config.target_bandwidths
+            self.codec_bandwidth = min(
+                target_bandwidths, key=lambda x: abs(x - codec_bandwidth)
             )
 
         else:
@@ -481,14 +523,21 @@ class DiscreteAudioIO(AbsIO):
         # Remove vocabulary offsets to get original token indices
         for stream_idx in range(self.codec_n_streams):
             global_stream_idx = self.ssl_n_streams + stream_idx
-            offset_start, _ = self._stream_intervals[global_stream_idx]
+            offset_start, offset_end = self._stream_intervals[global_stream_idx]
+
+            # NOTE(Jinchuan): Maybe need a warning if this triggers?
+            codec_codes[..., stream_idx] = torch.clip(
+                codec_codes[..., stream_idx],
+                min=offset_start + 1,
+                max=offset_end - 1,
+            )
 
             codec_codes[..., stream_idx] -= offset_start + 1
 
         # Decode codec tokens to audio
         audio, audio_lengths = self._codec_decode_batch(codec_codes, lengths)
 
-        return audio, audio_lengths
+        return audio, audio_lengths, self.sample_rate
 
     def _codec_decode_batch(
         self, codes: torch.Tensor, lengths: torch.Tensor
@@ -519,6 +568,16 @@ class DiscreteAudioIO(AbsIO):
             # Calculate audio sample lengths from frame lengths
             audio_lengths = lengths * self.frame_shift
 
+        elif self.codec_choice == "Xcodec":
+            codes = codes.permute(0, 2, 1)  # [batch, codec_n_streams, time]
+            audio = self.codec_model.decode(
+                codes
+            ).audio_values  # [batch, num_channels, num_samples]
+            # Ensure audio has channel dimension [batch, 1, num_samples]
+            if audio.dim() == 2:
+                audio = audio.unsqueeze(1)
+
+            audio_lengths = lengths * self.frame_shift
         else:
             raise NotImplementedError(
                 f"Codec choice '{self.codec_choice}' not implemented for decoding"
@@ -543,7 +602,7 @@ class DiscreteAudioIO(AbsIO):
                 raise ValueError(
                     "ESPnet-Hubert SSL model doesn't support multi-channel audio"
                 )
-            feats = self.ssl_model.encode(data.squeeze(1), length)["encoder_output"][-1]
+            feats = self.ssl_model.inference_encode(data.squeeze(1), length)[0]
             ssl_codes = self.km_model(feats)
         else:
             raise NotImplementedError(f"SSL choice '{self.ssl_choice}' not implemented")
@@ -576,6 +635,16 @@ class DiscreteAudioIO(AbsIO):
             # Permute from [codec_n_streams, batch, time]
             # to [batch, time, codec_n_streams]
             codes = codes.permute(1, 2, 0)[:, :, : self.codec_n_streams]
+        elif self.codec_choice == "Xcodec":
+            max_len = int(length.max().item())
+            data_trimmed = data[:, :, :max_len]
+            with torch.autocast("cuda", dtype=data_trimmed.dtype):
+                codes = self.codec_model.encode(
+                    data_trimmed,
+                    bandwidth=self.codec_bandwidth,
+                    return_dict=False,
+                )  # [batch, num_quantizers, time]
+            codes = codes.permute(0, 2, 1)[:, :, : self.codec_n_streams]
 
         else:
             raise NotImplementedError(
@@ -594,8 +663,9 @@ class DiscreteAudioIO(AbsIO):
         Returns:
             Frame length after encoding (number of frames)
         """
-        wav, _ = data
-        frame_length = wav.shape[-1] // self.frame_shift
+        wav, sr = data
+        num_samples = wav.shape[-1] * self.sample_rate / sr
+        frame_length = num_samples // self.frame_shift
 
         if self.delay_interleave:
             frame_length = frame_length + self.num_stream() - 1
@@ -620,8 +690,18 @@ class DiscreteAudioIO(AbsIO):
                 - conti_feat: Tuple of (length, transposed_audio) for GPU encoding
                 - loss_mask: Stream weights broadcasted to [length, num_stream]
         """
-        wav, _ = data
-        length = self.find_length(data)
+        wav, sr = data
+
+        assert wav.ndim == 2, "Audio array must be 2D: [num_channels, num_samples]"
+        wav = wav[:1]  # Use only first channel for tokenization
+
+        # Resample if sample rate doesn't match
+        if sr != self.sample_rate:
+            wav = torchaudio.functional.resample(
+                torch.from_numpy(wav), sr, self.sample_rate
+            ).numpy()
+
+        length = self.find_length((wav, self.sample_rate))
 
         ones = np.ones((length, self.num_stream())).astype(np.int32)
         paddings = ones * 0  # Placeholder tokens, actual encoding on GPU
@@ -721,31 +801,41 @@ class DiscreteAudioIO(AbsIO):
     def copy_for_worker(self) -> "DiscreteAudioIO":
         """Create lightweight copy for multiprocessing workers.
 
-        Creates a new instance with the same parameters (loads models)
-        then removes the heavy model components to reduce memory usage
-        in workers while keeping necessary metadata.
+        Keeps preprocessing metadata without loading or copying model weights.
 
         Returns:
             Lightweight copy suitable for workers
         """
-        # Create new instance with same parameters (loads models)
-        worker_copy = self.__class__(
-            codec_choice=self.codec_choice,
-            codec_hf_model_tag=self.codec_hf_model_tag,
-            codec_max_token_per_frame=self.codec_max_token_per_frame,
-            ssl_choice=self.ssl_choice,
-            ssl_hf_model_tag=self.ssl_hf_model_tag,
-            stream_weights=self.stream_weights,
-            delay_interleave=self.delay_interleave,
-            device="cpu",  # Workers use CPU
-        )
-
-        # Remove heavy model components after initialization
+        worker_copy = copy.copy(self)
+        worker_copy._modules = self._modules.copy()
+        worker_copy.device = "cpu"
         worker_copy.codec_model = None
         worker_copy.ssl_model = None
         worker_copy.km_model = None
 
         return worker_copy
+
+    def dummy_forward(self, ref_tensor: torch.Tensor) -> torch.Tensor:
+        """Perform a dummy forward pass to include parameters in the graph.
+
+        This ensures all encoder parameters participate in the backward pass
+        for proper gradient synchronization in distributed training.
+
+        Args:
+            ref_tensor: Reference tensor to get device and dtype from
+
+        Returns:
+            Output tensor from encode_batch (raw, not summed)
+        """
+        dummy_samples = self.frame_shift * 20
+        dummy_data = torch.zeros(
+            1, dummy_samples, 1, device=ref_tensor.device, dtype=ref_tensor.dtype
+        )
+        dummy_length = torch.tensor(
+            [dummy_samples], device=ref_tensor.device, dtype=torch.long
+        )
+        codes = self.encode_batch(dummy_data, dummy_length)
+        return codes
 
 
 class ContinuousAudioIO(AbsIO):
@@ -762,6 +852,7 @@ class ContinuousAudioIO(AbsIO):
         attn_implementation: str = None,
         dtype: str = "bfloat16",
         device: str = "cpu",
+        load_pretrained: bool = True,
     ):
         """Initialize continuous audio encoder.
 
@@ -772,6 +863,11 @@ class ContinuousAudioIO(AbsIO):
             attn_implementation: Attention implementation type
             dtype: Model dtype ("bfloat16", "float16", etc.)
             device: Device for model ("cpu", "cuda", etc.)
+            load_pretrained: Load the encoder's pretrained weights. False builds
+                it from the config alone, for a caller that is about to load
+                a checkpoint carrying them: the omni model these come from is
+                then never downloaded (65.68 GiB for Qwen3-Omni-30B-A3B,
+                of which the encoder keeps 1.21).
         """
         super().__init__(modality="audio", is_discrete=False)
 
@@ -779,6 +875,7 @@ class ContinuousAudioIO(AbsIO):
         self.encoder_choice = encoder_choice
         self.encoder_hf_model_tag = encoder_hf_model_tag
         self.attn_implementation = attn_implementation
+        self.load_pretrained = load_pretrained
         self.dtype_str = dtype
 
         # Convert string dtype to torch dtype
@@ -793,41 +890,86 @@ class ContinuousAudioIO(AbsIO):
             if self.encoder_hf_model_tag == "Qwen/Qwen2.5-Omni-7B":
                 from transformers import (
                     Qwen2_5OmniForConditionalGeneration,
-                    Qwen2_5OmniProcessor,
+                    Qwen2_5OmniThinkerForConditionalGeneration,
                 )
 
-                # Load full Qwen multimodal model
-                full_model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
-                    self.encoder_hf_model_tag,
-                    attn_implementation=self.attn_implementation,
-                    torch_dtype=self.dtype,
+                model_class = Qwen2_5OmniForConditionalGeneration
+                thinker_class = Qwen2_5OmniThinkerForConditionalGeneration
+
+            elif self.encoder_hf_model_tag == "Qwen/Qwen3-Omni-30B-A3B-Instruct":
+                from transformers import (
+                    Qwen3OmniMoeForConditionalGeneration,
+                    Qwen3OmniMoeThinkerForConditionalGeneration,
                 )
 
-                # Remove unnecessary components, keep only audio tower
-                del full_model.thinker.model  # Remove language model
-                del full_model.thinker.visual  # Remove vision components
-                del full_model.thinker.lm_head  # Remove output head
-                self.model = full_model.thinker.to(self.device)
-
-                # Load processor for audio preprocessing
-                self.processor = Qwen2_5OmniProcessor.from_pretrained(
-                    self.encoder_hf_model_tag
-                ).feature_extractor
-
-                # Set model attributes
-                self.d_model = self.model.audio_tower.config.output_dim
-                self.sample_rate = self.processor.sampling_rate
-                self.hop_length = self.processor.hop_length
-                self.n_samples = self.processor.n_samples
+                model_class = Qwen3OmniMoeForConditionalGeneration
+                thinker_class = Qwen3OmniMoeThinkerForConditionalGeneration
 
             else:
                 raise NotImplementedError(
                     f"Model {self.encoder_hf_model_tag} not implemented"
                 )
+
+            if self.load_pretrained:
+                # Load full Qwen multimodal model
+                thinker = model_class.from_pretrained(
+                    self.encoder_hf_model_tag,
+                    attn_implementation=self.attn_implementation,
+                    torch_dtype=self.dtype,
+                ).thinker
+            else:
+                thinker = self._thinker_without_weights(thinker_class)
+
+            # Remove unnecessary components, keep only audio tower
+            del thinker.model  # Remove language model
+            del thinker.visual  # Remove vision components
+            del thinker.lm_head  # Remove output head
+            self.model = thinker.to(self.device)
+
+            # Load processor for audio preprocessing. AutoFeatureExtractor
+            # rather than AutoProcessor: an omni checkpoint's processor also
+            # builds the image and video ones, and the video processor
+            # imports torchvision, which no espnet extra declares and which
+            # this speech-only path never uses. Both read the same
+            # `feature_extractor_type` out of preprocessor_config.json -
+            # verified equal on Qwen3-Omni-30B-A3B-Instruct: same class,
+            # equal to_dict(), bit-identical input_features.
+            from transformers import AutoFeatureExtractor
+
+            self.processor = AutoFeatureExtractor.from_pretrained(
+                self.encoder_hf_model_tag
+            )
+
+            # Set model attributes
+            self.d_model = self.model.audio_tower.config.output_dim
+            self.sample_rate = self.processor.sampling_rate
+            self.hop_length = self.processor.hop_length
+
         else:
             raise NotImplementedError(
                 f"Encoder choice {self.encoder_choice} not implemented"
             )
+
+    def _thinker_without_weights(self, thinker_class):
+        """Build the omni model's thinker from its config alone.
+
+        Only the audio tower is kept, and it is 1.8% of the checkpoint
+        (1.21 of 65.68 GiB for Qwen3-Omni-30B-A3B), so everything else is
+        built on the meta device - no memory, no download beyond the config.
+        The tower is built for real, because its sinusoidal position table
+        is a non-persistent buffer: no checkpoint carries it, and a meta
+        tensor would stay empty.
+        """
+        from transformers import AutoConfig
+
+        config = AutoConfig.from_pretrained(self.encoder_hf_model_tag)
+        kwargs = dict(attn_implementation=self.attn_implementation, dtype=self.dtype)
+        with torch.device("meta"):
+            thinker = thinker_class._from_config(config.thinker_config, **kwargs)
+        thinker.audio_tower = type(thinker.audio_tower)._from_config(
+            config.thinker_config.audio_config, **kwargs
+        )
+        return thinker
 
     def preprocess(
         self, data: Tuple[np.ndarray, int]
@@ -846,16 +988,23 @@ class ContinuousAudioIO(AbsIO):
                 - conti_feat: Tuple of (after_length, mel_features)
                 - loss_mask: Zero array [after_length, 1] (no discrete tokens)
         """
-        wav, fs = data
-        if fs != self.sample_rate:
-            raise ValueError("Imcompatible sampling rate")
 
-        if wav.shape[0] != 1:
-            raise ValueError("Only support single-channel audio")
+        wav, fs = data
+
+        if wav.ndim != 2:
+            raise ValueError("Input audio must be 2D array [num_channels, num_samples]")
+
+        if wav.shape[0] > wav.shape[1]:
+            wav = wav.T
+
+        # Convert multi-channel to single-channel by taking the first channel
         wav = wav[0]
 
-        if wav.shape[0] > self.n_samples:
-            raise ValueError("Input audio is too long to process")
+        # Resample if sample rate is wrong
+        if fs != self.sample_rate:
+            wav = torchaudio.functional.resample(
+                torch.from_numpy(wav), fs, self.sample_rate
+            ).numpy()
 
         # Extract mel-spectrogram features using processor
         output = self.processor(
@@ -863,18 +1012,17 @@ class ContinuousAudioIO(AbsIO):
             truncation=False,
             return_tensors="np",
             do_normalize=True,
+            max_length=wav.shape[0],
             return_token_stamps=True,
             return_attention_mask=True,
             sampling_rate=self.sample_rate,
         )
 
-        # Get valid features based on attention mask
-        before_length = output["attention_mask"].sum()
+        before_length = wav.shape[0] // self.hop_length
         feat = output["input_features"][0, :, :before_length].T
 
         # Calculate output length after model's two-layer downsampling
-        after_length = (before_length - 1) // 2 + 1  # First downsample
-        after_length = (after_length - 2) // 2 + 1  # Second downsample
+        after_length = self.find_length(None, before_length)
 
         paddings = np.zeros((after_length, 1)).astype(np.int32)
 
@@ -902,36 +1050,65 @@ class ContinuousAudioIO(AbsIO):
 
         # Extract audio features using the encoder
         audio_features = self.model.get_audio_features(
-            batch_data,
-            feature_attention_mask=mask,
+            batch_data, feature_attention_mask=mask
         )
+        # Qwen encoders can return a tensor or a structured model output.
+        if not isinstance(audio_features, torch.Tensor):
+            audio_features = audio_features.last_hidden_state
         # Calculate output lengths after model's downsampling
-        output_length = (length - 1) // 2 + 1
-        output_length = (output_length - 2) // 2 + 1
-        # Split concatenated features back into individual samples
+        output_length = self.find_length(None, length)
         audio_features = audio_features.split(output_length.tolist(), dim=0)
 
         return audio_features
 
-    def find_length(self, data: Tuple[np.ndarray, int]) -> int:
+    def find_length(
+        self,
+        data: Tuple[np.ndarray, int],
+        before_length: Union[int, torch.Tensor] = None,
+    ) -> Union[int, torch.Tensor]:
         """Calculate frame length after encoding.
 
-        We don't call self.processor as it's very slow to find the length
+        We don't call self.processor as it's very slow to find the length.
 
         Args:
             data: Tuple of (audio_array, sample_rate) where audio_array
-                  has shape [num_channels, num_samples]
+                  has shape [num_channels, num_samples]. Can be None if
+                  before_length is provided.
+            before_length: Pre-computed frame length before downsampling.
+                  If provided, data is ignored. Can be int or torch.Tensor
+                  for batch processing.
 
         Returns:
-            Frame length after encoding (number of frames)
+            Frame length after encoding. Returns int if before_length is int
+            or data is provided, returns torch.Tensor if before_length is
+            a tensor.
         """
-        wav, _ = data
-        frame_length = wav.shape[-1] // self.hop_length  # Initial frames
-        # Apply same downsampling as the encoder model
-        frame_length = (frame_length - 1) // 2 + 1  # First layer downsampling
-        frame_length = (frame_length - 2) // 2 + 1  # Second layer downsampling
+        if before_length is not None:
+            frame_length = before_length
+        else:
+            wav, sr = data
+            num_samples = wav.shape[-1] * self.sample_rate / sr
+            frame_length = int(num_samples) // self.hop_length
 
-        return int(frame_length)
+        if self.encoder_hf_model_tag == "Qwen/Qwen2.5-Omni-7B":
+            # Apply same downsampling as the encoder model
+            frame_length = (frame_length - 1) // 2 + 1  # First layer downsampling
+            frame_length = (frame_length - 2) // 2 + 1  # Second layer downsampling
+
+        elif self.encoder_hf_model_tag == "Qwen/Qwen3-Omni-30B-A3B-Instruct":
+            # Copied from modeling_qwen3_omni_moe.py L84-87
+            input_lengths_leave = frame_length % 100
+            feat_lengths = (input_lengths_leave - 1) // 2 + 1
+            frame_length = (
+                ((feat_lengths - 1) // 2 + 1 - 1) // 2 + 1 + (frame_length // 100) * 13
+            )
+
+        else:
+            raise NotImplementedError(
+                f"Model {self.encoder_hf_model_tag} not implemented"
+            )
+
+        return frame_length
 
     def copy_for_worker(self) -> "ContinuousAudioIO":
         """Create lightweight copy for multiprocessing workers.
@@ -942,18 +1119,9 @@ class ContinuousAudioIO(AbsIO):
         Returns:
             Lightweight copy suitable for workers
         """
-        # Create new instance with same parameters
-        worker_copy = self.__class__(
-            encoder_choice=self.encoder_choice,
-            encoder_hf_model_tag=self.encoder_hf_model_tag,
-            attn_implementation=self.attn_implementation,
-            dtype=self.dtype_str,
-            device="cpu",  # Workers use CPU
-        )
-
-        # Remove the heavy model components for workers
-        # Keep only the processor which is needed for preprocessing
-        del worker_copy.model
+        worker_copy = copy.copy(self)
+        worker_copy._modules = self._modules.copy()
+        worker_copy.device = "cpu"
         worker_copy.model = None
 
         return worker_copy
@@ -965,3 +1133,28 @@ class ContinuousAudioIO(AbsIO):
             Feature dimension of encoder output
         """
         return self.d_model
+
+    def dummy_forward(self, ref_tensor: torch.Tensor) -> torch.Tensor:
+        """Perform a dummy forward pass to include parameters in the graph.
+
+        This ensures all encoder parameters participate in the backward pass
+        for proper gradient synchronization in distributed training.
+
+        Args:
+            ref_tensor: Reference tensor to get device and dtype from
+
+        Returns:
+            Output tensor from encode_batch (raw, not summed)
+        """
+        # Get mel dimension from processor (feature_size for Whisper-style)
+        n_mels = self.processor.feature_size
+        dummy_frames = 4  # Minimal number of frames
+        # Input format: [batch, time, n_mels] (spectrogram features)
+        dummy_data = torch.zeros(
+            1, dummy_frames, n_mels, device=ref_tensor.device, dtype=ref_tensor.dtype
+        )
+        dummy_length = torch.tensor(
+            [dummy_frames], device=ref_tensor.device, dtype=torch.long
+        )
+        feats = self.encode_batch(dummy_data, dummy_length)
+        return feats[0]

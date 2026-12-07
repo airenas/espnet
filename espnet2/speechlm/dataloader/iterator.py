@@ -7,7 +7,7 @@ import json
 import logging
 import random
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple, TypeVar, Union
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
 
 from torch.utils.data import DataLoader
 
@@ -32,10 +32,13 @@ class DataIteratorFactory:
         - State saving/loading for training resumption
 
     Args:
-        unregistered_specifier: Space-separated unregistered data specs.
+        unregistered_specifier: List of literal unregistered data specs.
             Format: "task:name:data_json[:factor]"
             Example: "asr:librispeech:train.json:2.0"
-        registered_specifier: Space-separated registered data specs.
+            Legacy whitespace-separated strings are also accepted; use a list
+            for paths containing whitespace. Quotes and backslashes are literal.
+        registered_specifier: List of literal registered data specs, or a legacy
+            whitespace-separated string.
             Format: "task:name[:factor]"
             Example: "tts:ljspeech:1.5"
         stats_dir: Directory containing statistics files (str or Path).
@@ -66,8 +69,8 @@ class DataIteratorFactory:
 
     def __init__(
         self,
-        unregistered_specifier: str,
-        registered_specifier: str,
+        unregistered_specifier: Union[str, Sequence[str]] = "",
+        registered_specifier: Union[str, Sequence[str]] = "",
         stats_dir: Union[str, Path] = None,
         loader_state: Optional[Path] = None,
         collate_fn: Optional[Callable] = None,
@@ -78,10 +81,15 @@ class DataIteratorFactory:
         world_size: int = 1,
         shuffle: bool = False,
         sequential_load: bool = False,
+        save_loader_state: bool = False,
         seed: int = 42,
     ):
         self.collate_fn = collate_fn
         self.num_workers = num_workers
+        self.loader_state = loader_state
+        self.save_loader_state = save_loader_state
+        self.rank = rank
+        self.world_size = world_size
         self.shuffle = shuffle
         self.sequential_load = sequential_load
         self.seed = seed
@@ -120,7 +128,9 @@ class DataIteratorFactory:
         self.dataset = dataset
 
         if self.sequential_load:
-            assert self.num_workers == 0, "No multiple workers during collect_stats"
+            assert (
+                self.num_workers == 0
+            ), "No multiple workers during sequential loading"
 
             all_subsets = dataset.get_all_examples()
             self.batched_examples = []
@@ -176,16 +186,37 @@ class DataIteratorFactory:
                 all_examples, all_lengths, batch_size, batchfy_method
             )
             self.batched_examples = batched_examples
-            logging.info(f"Overall number of batches: {len(batched_examples)}")
 
             # Only save state if loader_state path was provided
-            if loader_state is not None:
+            if loader_state is not None and save_loader_state:
                 self.save_iterator_state(loader_state)
         else:
             # loader_state is not None and exists
-            self.load_iterator_state(loader_state)
+            self.batched_examples = self.load_iterator_state(loader_state)
 
-    def build_iter(self, global_step: int = 0, length: int = None) -> DataLoader:
+        logging.info(f"Overall number of batches: {len(self.batched_examples)}")
+
+    def build_index(self, seed: int) -> List[int]:
+        """Build a batch index ordering for a given seed.
+
+        Args:
+            seed: Random seed for shuffling. Different seeds produce
+                different orderings.
+
+        Returns:
+            List of batch indices, shuffled if self.shuffle is True.
+        """
+        index = list(range(len(self.batched_examples)))
+
+        if self.shuffle:
+            rng = random.Random(seed)
+            rng.shuffle(index)
+
+        return index
+
+    def build_iter(
+        self, global_step: int = 0, length: Optional[int] = None
+    ) -> DataLoader:
         """Get a DataLoader for a specific range of batches.
 
         Supports endless epochs by wrapping around when batches are
@@ -195,6 +226,7 @@ class DataIteratorFactory:
         Args:
             global_step: Starting batch index (must be non-negative).
             length: Number of batches to include (must be positive).
+                If None, defaults to total number of batches.
 
         Returns:
             DataLoader that iterates over the specified batch range.
@@ -204,31 +236,27 @@ class DataIteratorFactory:
         """
         total_batches = len(self.batched_examples)
 
-        if length is None:
-            length = total_batches
-
-        # Validate parameters
+        if total_batches == 0:
+            raise ValueError("No batches available")
         if global_step < 0:
             raise ValueError(f"global_step must be non-negative, got {global_step}")
-        if length <= 0:
+        if length is not None and length <= 0:
             raise ValueError(f"length must be positive, got {length}")
-        if total_batches == 0:
-            raise ValueError("No batches available. Cannot create iterator.")
 
-        # Normalize global_step to be within range
-        start_idx = global_step % total_batches
+        length = total_batches if length is None else length
 
-        # Build batch subset with wrapping
-        batch_subset = [
-            self.batched_examples[(start_idx + i) % total_batches]
-            for i in range(length)
-        ]
+        index = None
 
-        # Shuffle if needed
-        if self.shuffle:
-            rng = random.Random(self.seed + global_step)
-            rng.shuffle(batch_subset)
-            logging.info(f"Shuffled batches with seed {self.seed + global_step}")
+        batch_index = []
+        for n in range(global_step, global_step + length):
+            # Enter a new epoch, regenerate the index
+            if n % total_batches == 0 or index is None:
+                real_epoch = n // total_batches
+                index = self.build_index(self.seed + real_epoch)
+
+            batch_index.append(index[n % total_batches])
+
+        batch_subset = [self.batched_examples[n] for n in batch_index]
 
         # Calculate epoch information for logging
         start_epoch = global_step // total_batches
@@ -238,13 +266,13 @@ class DataIteratorFactory:
         if start_epoch == end_epoch:
             logging.info(
                 f"Created DataLoader with {length} batches "
-                f"(epoch {start_epoch}, steps {global_step} to {end_step})"
+                f"(epoch {start_epoch}, steps {global_step} to {end_step - 1})"
             )
         else:
             logging.info(
                 f"Created DataLoader with {length} batches "
                 f"(epochs {start_epoch} to {end_epoch}, "
-                f"steps {global_step} to {end_step})"
+                f"steps {global_step} to {end_step - 1})"
             )
 
         # Create DataLoader with batch_sampler
@@ -253,7 +281,23 @@ class DataIteratorFactory:
             batch_sampler=batch_subset,
             num_workers=self.num_workers,
             collate_fn=self.collate_fn,
+            prefetch_factor=10 if self.num_workers > 0 else None,
+            pin_memory=True,
+            persistent_workers=True if self.num_workers > 0 else False,
         )
+
+        # Save batch_subset state if enabled
+        if self.save_loader_state and self.loader_state is not None:
+            loader_state_dir = Path(self.loader_state).parent
+            loader_state_dir.mkdir(parents=True, exist_ok=True)
+            filename = (
+                f"batch_subset_rank{self.rank}_world{self.world_size}"
+                f"_step{global_step}_len{length}.json"
+            )
+            state_file = loader_state_dir / filename
+            with open(state_file, "w") as f:
+                json.dump(batch_subset, f)
+            logging.info(f"Saved batch_subset to {state_file}")
 
         return dataloader
 
@@ -292,28 +336,33 @@ class DataIteratorFactory:
 
         # Convert nested lists back to proper structure:
         # Each batch is a list of tuples (converted from lists by JSON)
-        self.batched_examples = [
+        batched_examples = [
             [tuple(example) for example in batch] for batch in state["batched_examples"]
         ]
 
         logging.info(
             f"Loaded iterator state from {loader_state} "
-            f"with {len(self.batched_examples)} batches"
+            f"with {len(batched_examples)} batches"
         )
+
+        return batched_examples
 
 
 def _parse_data_specifier(
-    task_data_factors: str,
-    task_registered_data_factors: str,
+    task_data_factors: Union[str, Sequence[str]],
+    task_registered_data_factors: Union[str, Sequence[str]],
 ) -> Tuple[List[Tuple], List[Tuple]]:
     """Parse data specifier strings into structured tuples.
 
     Args:
-        task_data_factors: Space-separated unregistered data specifiers.
+        task_data_factors: List of literal unregistered data specifiers.
             Format: "task:name:data_json[:factor]"
             Example: "asr:librispeech:train.json:2.0"
-        task_registered_data_factors: Space-separated registered data
-            specifiers. Format: "task:name[:factor]"
+            Legacy whitespace-separated strings retain their original split()
+            behavior. Use a list for paths containing whitespace, for example
+            ["dialogue:demo:/path with spaces/data.json"].
+        task_registered_data_factors: List of literal registered data specifiers,
+            or a legacy whitespace-separated string. Format: "task:name[:factor]"
             Example: "tts:ljspeech:1.5"
 
     Returns:
@@ -324,9 +373,16 @@ def _parse_data_specifier(
     Raises:
         ValueError: If specifier format is invalid.
     """
+    # CLI entrypoints pass lists. Keep the pre-existing Python string interface
+    # without interpreting shell quotes or removing literal backslashes.
+    if isinstance(task_data_factors, str):
+        task_data_factors = task_data_factors.split()
+    if isinstance(task_registered_data_factors, str):
+        task_registered_data_factors = task_registered_data_factors.split()
+
     cache_unregistered = []
-    if task_data_factors.strip():
-        for entry in task_data_factors.split():
+    if task_data_factors:
+        for entry in task_data_factors:
             parts = entry.split(":")
             if len(parts) == 4:
                 task, name, data_json, factor = parts
@@ -342,8 +398,8 @@ def _parse_data_specifier(
             cache_unregistered.append((task, name, data_json, factor))
 
     cache_registered = []
-    if task_registered_data_factors.strip():
-        for entry in task_registered_data_factors.split():
+    if task_registered_data_factors:
+        for entry in task_registered_data_factors:
             parts = entry.split(":")
             if len(parts) == 3:
                 task, name, factor = parts

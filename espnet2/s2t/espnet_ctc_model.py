@@ -1,7 +1,7 @@
 from typing import Dict, List, Optional, Tuple, Union
 
 import torch
-from torch.cuda.amp import autocast
+from torch.amp import autocast
 from typeguard import typechecked
 
 from espnet2.asr.ctc import CTC
@@ -124,7 +124,7 @@ class ESPnetS2TCTCModel(AbsESPnetModel):
         memory_mask = (~make_pad_mask(memory_lengths)[:, None, :]).to(memory.device)
 
         # Extract speech features
-        with autocast(False):
+        with autocast("cuda", enabled=False):
             # 1. Extract feats
             feats, feats_lengths = self._extract_feats(speech, speech_lengths)
 
@@ -146,6 +146,15 @@ class ESPnetS2TCTCModel(AbsESPnetModel):
             memory_mask=memory_mask,
         )
         return encoder_out, encoder_out_lens
+
+    def frames(self, encoder_out: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        """Return only audio positions from an encoded, equally prefixed batch.
+
+        The convolutional frontend prepends one position per prefix token.
+        Prompt text is supplied through cross-attention and adds no positions
+        to this axis. Keep this layout knowledge here for long-form callers.
+        """
+        return encoder_out[:, prefix.size(1) :]
 
     def forward(
         self,

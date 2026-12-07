@@ -61,7 +61,7 @@ class MultiConvConformerEncoder(AbsEncoder):
         attention_dropout_rate (float): Dropout rate in attention.
         cgmlp_linear_units (int): The number of units used in CGMLP block.
         multicgmlp_type (str): "sum", "weighted_sum", "concat" or "concat_fusion".
-        multicgmlp_kernel_sizes (str): Comma seperated list of kernel sizes.
+        multicgmlp_kernel_sizes (str): Comma separated list of kernel sizes.
         multicgmlp_merge_conv_kernel (int): The number of kernels used in depthwise
             convolution fusion in MultiCGMLP.
         use_linear_after_conv (bool): Whether to use a linear layer after MultiCGMLP.
@@ -86,6 +86,7 @@ class MultiConvConformerEncoder(AbsEncoder):
         zero_triu (bool): Whether to zero the upper triangular part of attention matrix.
         cnn_module_kernel (int): Kernerl size of convolution module.
         padding_idx (int): Padding idx for input_layer=embed.
+        use_sdpa (bool): Whether to use PyTorch's scaled_dot_product_attention.
 
     """
 
@@ -125,6 +126,7 @@ class MultiConvConformerEncoder(AbsEncoder):
         stochastic_depth_rate: Union[float, List[float]] = 0.0,
         layer_drop_rate: float = 0.0,
         max_pos_emb_len: int = 5000,
+        use_sdpa: bool = False,
     ):
         super().__init__()
         self._output_size = output_size
@@ -249,6 +251,11 @@ class MultiConvConformerEncoder(AbsEncoder):
                 attention_heads,
                 output_size,
                 attention_dropout_rate,
+                False,  # qk_norm
+                False,  # use_flash_attn
+                False,  # causal
+                False,  # cross_attn
+                use_sdpa,
             )
         elif selfattention_layer_type == "legacy_rel_selfattn":
             assert pos_enc_layer_type == "legacy_rel_pos"
@@ -257,6 +264,8 @@ class MultiConvConformerEncoder(AbsEncoder):
                 attention_heads,
                 output_size,
                 attention_dropout_rate,
+                False,  # zero_triu
+                use_sdpa,
             )
             logging.warning(
                 "Using legacy_rel_selfattn and it will be deprecated in the future."
@@ -269,6 +278,7 @@ class MultiConvConformerEncoder(AbsEncoder):
                 output_size,
                 attention_dropout_rate,
                 zero_triu,
+                use_sdpa,
             )
         else:
             raise ValueError("unknown encoder_attn_layer: " + selfattention_layer_type)

@@ -15,7 +15,7 @@ import torch
 from typeguard import typechecked
 
 from espnet2.asr.encoder.abs_encoder import AbsEncoder
-from espnet2.asr.encoder.hubert_encoder import (  # noqa: H301
+from espnet2.asr.encoder.hubert_encoder import (
     FairseqHubertPretrainEncoder,
     TorchAudioHuBERTPretrainEncoder,
 )
@@ -121,7 +121,7 @@ class HubertTask(AbsTask):
 
     @classmethod
     def add_task_arguments(cls, parser: argparse.ArgumentParser):
-        group = parser.add_argument_group(description="Task related")
+        group = parser.add_argument_group("Task related")
 
         # NOTE(kamo): add_arguments(..., required=True) can't be used
         # to provide --print_config mode. Instead of it, do as
@@ -168,7 +168,7 @@ class HubertTask(AbsTask):
             help="The number of classes in hubert",
         )
 
-        group = parser.add_argument_group(description="Preprocess related")
+        group = parser.add_argument_group("Preprocess related")
         group.add_argument(
             "--use_preprocessor",
             type=str2bool,
@@ -213,36 +213,7 @@ class HubertTask(AbsTask):
             default=None,
             help="Scale the maximum amplitude to the given value.",
         )
-        group.add_argument(
-            "--rir_scp",
-            type=str_or_none,
-            default=None,
-            help="The file path of rir scp file.",
-        )
-        group.add_argument(
-            "--rir_apply_prob",
-            type=float,
-            default=1.0,
-            help="THe probability for applying RIR convolution.",
-        )
-        group.add_argument(
-            "--noise_scp",
-            type=str_or_none,
-            default=None,
-            help="The file path of noise scp file.",
-        )
-        group.add_argument(
-            "--noise_apply_prob",
-            type=float,
-            default=1.0,
-            help="The probability applying Noise adding.",
-        )
-        group.add_argument(
-            "--noise_db_range",
-            type=str,
-            default="13_15",
-            help="The range of noise decibel level.",
-        )
+        cls.add_augmentation_arguments(parser, short_noise_thres=False)
         parser.add_argument(
             "--pred_masked_weight",
             type=float,
@@ -327,7 +298,7 @@ class HubertTask(AbsTask):
                 noise_apply_prob=getattr(args, "noise_apply_prob", 1.0),
                 noise_db_range=getattr(args, "noise_db_range", "13_15"),
                 short_noise_thres=getattr(args, "short_noise_thres", 0.5),
-                speech_volume_normalize=getattr(args, "rir_scp", None),
+                speech_volume_normalize=getattr(args, "speech_volume_normalize", None),
                 **getattr(args, "preprocessor_conf", {}),
             )
         else:

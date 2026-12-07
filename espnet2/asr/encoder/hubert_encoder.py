@@ -8,6 +8,7 @@
 
 
 """Encoder definition."""
+
 import contextlib
 import copy
 import logging
@@ -531,9 +532,9 @@ class FairseqHubertPretrainEncoder(AbsEncoder):
         self.use_amp = use_amp
         try:
             from fairseq.data.dictionary import Dictionary
-            from fairseq.models.hubert.hubert import HubertConfig  # noqa: H301
-            from fairseq.models.hubert.hubert import HubertModel  # noqa: H301
-            from fairseq.models.hubert.hubert import (  # noqa: H301
+            from fairseq.models.hubert.hubert import (
+                HubertConfig,
+                HubertModel,
                 HubertPretrainingConfig,
             )
         except Exception as e:
@@ -623,11 +624,9 @@ class FairseqHubertPretrainEncoder(AbsEncoder):
         self.encoder.mask_emb = torch.nn.Parameter(
             torch.HalfTensor(self.cfg.encoder_embed_dim).uniform_()
         )
-        logging.info(
-            f"Hubert mask embedding re-initiallized!, \
+        logging.info(f"Hubert mask embedding re-initiallized!, \
             {self.encoder.mask_emb.dtype}, \
-            {self.use_amp}"
-        )
+            {self.use_amp}")
 
 
 def download_hubert(model_url, dir_path):

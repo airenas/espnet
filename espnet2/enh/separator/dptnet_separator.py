@@ -2,15 +2,12 @@ from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple, Union
 
 import torch
-from packaging.version import parse as V
 from torch_complex.tensor import ComplexTensor
 
 from espnet2.enh.layers.complex_utils import is_complex
 from espnet2.enh.layers.dptnet import DPTNet
 from espnet2.enh.layers.tcn import choose_norm
 from espnet2.enh.separator.abs_separator import AbsSeparator
-
-is_torch_1_9_plus = V(torch.__version__) >= V("1.9.0")
 
 
 class DPTNetSeparator(AbsSeparator):
@@ -47,7 +44,7 @@ class DPTNetSeparator(AbsSeparator):
                 intra-chunk Transformer block.
             nonlinear: the nonlinear function for mask estimation,
                        select from 'relu', 'tanh', 'sigmoid'
-            layer: int, number of stacked RNN layers. Default is 3.
+            layer: int, number of stacked RNN layers. Default is 6.
             segment_size: dual-path segment size
         """
         super().__init__()

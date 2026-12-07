@@ -4,7 +4,14 @@
 """Batching utilities for efficient data loading in SpeechLM training."""
 
 import logging
+import multiprocessing as mp
+import random
+from itertools import cycle, islice
 from typing import Dict, List, TypeVar
+
+import torch
+import torch.distributed as dist
+from sortedcontainers import SortedList
 
 logger = logging.getLogger(__name__)
 
@@ -60,15 +67,104 @@ def batchfy_bucket(
     return buckets
 
 
+_NUM_WORKERS = 8  # Fixed for reproducibility
+_FINISH_RATIO = 0.995  # Batch is "complete" when >= 99% full
+_N_STRATA = 64  # Number of length strata for diverse packing
+_SEED = 42  # Random seed for shuffling in diverse packing
+
+
+def _bfd_worker(items: List[tuple], batch_token: int) -> List[List[tuple]]:
+    """Worker: sort (length, key) items and run Best Fit Decreasing."""
+    sorted_items = sorted(items, key=lambda x: x[0], reverse=True)
+    batches, active = [], SortedList()
+    min_remaining = int((1.0 - _FINISH_RATIO) * batch_token)
+
+    for length, key in sorted_items:
+        idx = active.bisect_left((length, -1))
+        if idx < len(active):
+            rem, bid = active.pop(idx)
+            batches[bid].append((length, key))
+            if rem - length > min_remaining:
+                active.add((rem - length, bid))
+        else:
+            if batch_token - length > min_remaining:
+                active.add((batch_token - length, len(batches)))
+            batches.append([(length, key)])
+
+    return batches
+
+
+def _diverse_bfd_worker(items: List[tuple], batch_token: int) -> List[List[tuple]]:
+    """Stratified Best Fit: diversity + efficiency via interleaved packing.
+
+    Items are divided into length strata, shuffled within each stratum,
+    and interleaved (long, short, long, short...) before Best Fit packing.
+    This ensures each batch contains items from diverse length ranges while
+    maintaining high packing efficiency.
+    """
+
+    if not items:
+        return []
+
+    rng = random.Random(_SEED)
+    n = len(items)
+    n_strata = min(_N_STRATA, n)
+
+    # Sort and divide into length strata
+    sorted_items = sorted(items, key=lambda x: x[0])
+    strata = [[] for _ in range(n_strata)]
+    for i, item in enumerate(sorted_items):
+        strata[i * n_strata // n].append(item)
+
+    # Shuffle within each stratum for epoch-to-epoch variety
+    for s in strata:
+        rng.shuffle(s)
+
+    # Interleave: longest stratum first, alternate long/short
+    # Order: [longest, shortest, 2nd longest, 2nd shortest, ...]
+    reordered = []
+    left, right = 0, n_strata - 1
+    while left <= right:
+        reordered.append(strata[right])  # long first for efficiency
+        if left != right:
+            reordered.append(strata[left])
+        left += 1
+        right -= 1
+
+    # Round-robin across reordered strata
+    interleaved = []
+    max_len = max(len(s) for s in reordered)
+    for i in range(max_len):
+        for s in reordered:
+            if i < len(s):
+                interleaved.append(s[i])
+
+    # Best Fit packing
+    min_remaining = int((1.0 - _FINISH_RATIO) * batch_token)
+    batches, active = [], SortedList()
+
+    for length, key in interleaved:
+        idx = active.bisect_left((length, -1))
+        if idx < len(active):
+            rem, bid = active.pop(idx)
+            batches[bid].append((length, key))
+            if rem - length > min_remaining:
+                active.add((rem - length, bid))
+        else:
+            if batch_token - length > min_remaining:
+                active.add((batch_token - length, len(batches)))
+            batches.append([(length, key)])
+
+    return batches
+
+
 def batchfy_pack(
     keys: List[T], key_to_length: Dict[T, int], batch_token: int
 ) -> List[List[T]]:
-    """Create batches using pack batching strategy.
+    """Create batches using diverse Best Fit (parallel with 8 workers).
 
-    Uses Best Fit Decreasing algorithm to maximize batch utilization.
-    Samples are sorted by length (descending) and packed into batches
-    by finding the batch with minimum remaining space that can fit
-    each sample. Batches at 99% capacity are marked as finished.
+    Uses stratified interleaving to ensure length diversity within batches
+    while maintaining high packing efficiency.
 
     Args:
         keys: List of sample keys to batch.
@@ -78,44 +174,34 @@ def batchfy_pack(
     Returns:
         List of batches, where each batch is a list of keys.
     """
-    # Sort keys by length in descending order (largest first)
-    sorted_keys = sorted(keys, key=lambda k: key_to_length[k], reverse=True)
+    # Convert to (length, key) tuples - avoids copying dict to workers
+    items = [(key_to_length[k], k) for k in keys]
 
-    finished_batches = []
-    active_batches = []
-    active_totals = []
-    threshold = 0.99 * batch_token
+    # Skip multiprocessing for small inputs
+    if len(keys) < _NUM_WORKERS:
+        batches = _diverse_bfd_worker(items, batch_token)
+        return [[key for _, key in batch] for batch in batches]
 
-    for key in sorted_keys:
-        key_length = key_to_length[key]
+    # Split items → parallel (sort + pack) → merge
+    chunks = [items[i::_NUM_WORKERS] for i in range(_NUM_WORKERS)]
 
-        # Find the best active batch (minimum remaining space)
-        best_batch_idx = -1
-        min_remaining = float("inf")
+    with mp.Pool(_NUM_WORKERS) as pool:
+        results = pool.starmap(_diverse_bfd_worker, [(c, batch_token) for c in chunks])
 
-        for idx, total in enumerate(active_totals):
-            remaining = batch_token - total
-            if remaining >= key_length and remaining < min_remaining:
-                best_batch_idx = idx
-                min_remaining = remaining
+    # Merge: keep complete batches, re-pack incomplete ones
+    min_filled = int(_FINISH_RATIO * batch_token)
+    complete, redo = [], []
+    for batches in results:
+        for b in batches:
+            total = sum(length for length, _ in b)
+            (complete if total >= min_filled else redo).append(b)
 
-        if best_batch_idx >= 0:
-            # Add to existing active batch
-            active_batches[best_batch_idx].append(key)
-            active_totals[best_batch_idx] += key_length
+    if redo:
+        redo_items = [item for b in redo for item in b]
+        complete.extend(_diverse_bfd_worker(redo_items, batch_token))
 
-            # Check if batch is now finished (>= 99% full)
-            if active_totals[best_batch_idx] >= threshold:
-                finished_batches.append(active_batches[best_batch_idx])
-                del active_batches[best_batch_idx]
-                del active_totals[best_batch_idx]
-        else:
-            # Create new active batch
-            active_batches.append([key])
-            active_totals.append(key_length)
-
-    # Combine finished and remaining active batches
-    return finished_batches + active_batches
+    # Extract keys only (discard lengths)
+    return [[key for _, key in batch] for batch in complete]
 
 
 def batchfy(
@@ -173,6 +259,17 @@ def batchfy(
     return batches
 
 
+def _current_accelerator_device() -> torch.device | None:
+    """Return the device of the current accelerator, or ``None`` on CPU only."""
+    if hasattr(torch, "accelerator"):  # torch >= 2.5
+        if torch.accelerator.is_available():
+            return torch.accelerator.current_accelerator()
+        return None
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return None
+
+
 def synchronize_batches(batches: List[List[T]]) -> List[List[T]]:
     """Synchronize batches across all GPU ranks in distributed training.
 
@@ -187,34 +284,65 @@ def synchronize_batches(batches: List[List[T]]) -> List[List[T]]:
     Returns:
         Synchronized list of batches with duplicates added if necessary.
 
+    Raises:
+        RuntimeError: If some ranks have batches while others have none. A rank
+            with no batches cannot be padded, so the ranks would keep different
+            numbers of batches.
+
     Notes:
         - If torch.distributed is not initialized, returns unchanged
-        - If CUDA is not available, returns batches unchanged
+        - If torch.distributed is initialized but no accelerator is available,
+          raises RuntimeError (synchronization cannot be performed)
         - Duplicates are taken from the end of the batch list
     """
-    try:
-        import logging
-
-        import torch
-        import torch.distributed as dist
-    except ImportError:
-        # torch not available, return batches as-is
+    if not dist.is_initialized():
         return batches
 
-    if not torch.cuda.is_available() or not dist.is_initialized():
-        return batches
+    device = _current_accelerator_device()
+    if device is None:
+        # torch.distributed is initialized, but there is no accelerator to run the
+        # collective on. Returning early would silently let ranks continue with
+        # different numbers of batches, so fail loudly instead.
+        raise RuntimeError(
+            "synchronize_batches() requires an accelerator when torch.distributed "
+            "is initialized, but no accelerator device is available "
+            "(torch.accelerator reports none). Ranks would otherwise continue with "
+            "different numbers of batches without being synchronized. If CPU-only "
+            "distributed training is intended, run the collective on CPU explicitly."
+        )
 
     n_batches = len(batches)
-    n_batches_tensor = torch.Tensor([n_batches]).long().cuda()
+    n_batches_tensor = torch.tensor([n_batches], dtype=torch.long, device=device)
     n_batches_list = [
-        torch.Tensor([0]).long().cuda() for _ in range(dist.get_world_size())
+        torch.tensor([0], dtype=torch.long, device=device)
+        for _ in range(dist.get_world_size())
     ]
     dist.all_gather(n_batches_list, n_batches_tensor)
-    tgt_n_batches = max([t.cpu().item() for t in n_batches_list])
+    batch_counts = [t.item() for t in n_batches_list]
+    tgt_n_batches = max(batch_counts)
+
+    # Every rank sees the same batch_counts, so all ranks fail together here and
+    # none of them enters the padding below.
+    if tgt_n_batches > 0 and min(batch_counts) == 0:
+        raise RuntimeError(
+            "synchronize_batches() cannot synchronize a rank with no batches: "
+            f"batch counts per rank are {batch_counts}. Duplicating the last "
+            "batches cannot give an empty rank any batch, so the ranks would keep "
+            "different numbers of batches, or the empty rank would leave its "
+            "training loop while the other ranks wait in a collective. Check the "
+            "dataset sharding and the batch_token limit."
+        )
 
     if tgt_n_batches > n_batches:
-        batches = batches + batches[-(tgt_n_batches - n_batches) :]
-        logging.info("Synchronize sharded dataset across all process")
-        logging.info(f"#Batches: {n_batches} -> {tgt_n_batches}")
+        n_missing = tgt_n_batches - n_batches
+        # `batches[-n_missing:]` is shorter than n_missing when a rank holds fewer
+        # than half of tgt_n_batches batches, which would leave that rank short of
+        # tgt_n_batches; cycle the tail instead.
+        tail = batches[-n_missing:] if n_missing <= n_batches else batches
+        batches = batches + list(islice(cycle(tail), n_missing))
+        logger.info("Synchronize sharded dataset across all process")
+        logger.info(f"#Batches: {n_batches} -> {tgt_n_batches}")
+    else:
+        logger.info(f"No need to synchronize sharded dataset. #Batches: {n_batches}")
 
     return batches

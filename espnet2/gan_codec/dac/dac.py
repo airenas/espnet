@@ -2,6 +2,8 @@
 #  Apache 2.0  (http://www.apache.org/licenses/LICENSE-2.0)
 
 """DAC Modules."""
+
+import copy
 import functools
 import math
 import random
@@ -141,6 +143,8 @@ class DAC(AbsGANCodec):
         Args:
              TODO(jiatong)
         """
+        generator_params = copy.deepcopy(generator_params)
+        mel_loss_params = copy.deepcopy(mel_loss_params)
         super().__init__()
 
         # define modules

@@ -1,13 +1,14 @@
 # Adapted from https://github.com/yang-song/score_sde_pytorch/
 # and https://github.com/sp-uhh/sgmse
 """Various sampling methods."""
+
 import torch
 from scipy import integrate
 
 from .correctors import Corrector, corrector_dict
 from .predictors import Predictor, ReverseDiffusionPredictor, predictor_dict
 
-__all__ = ["Predictor", "Corrector", "get_sampler"]
+__all__ = ["Predictor", "Corrector", "get_pc_sampler", "get_ode_sampler"]
 
 
 def to_flattened_numpy(x):

@@ -65,7 +65,7 @@ class TargetSpeakerExtractionTask(AbsTask):
 
     @classmethod
     def add_task_arguments(cls, parser: argparse.ArgumentParser):
-        group = parser.add_argument_group(description="Task related")
+        group = parser.add_argument_group("Task related")
 
         # NOTE(kamo): add_arguments(..., required=True) can't be used
         # to provide --print_config mode. Instead of it, do as
@@ -106,7 +106,7 @@ class TargetSpeakerExtractionTask(AbsTask):
             help="The criterions binded with the loss wrappers.",
         )
 
-        group = parser.add_argument_group(description="Preprocess related")
+        group = parser.add_argument_group("Preprocess related")
         group.add_argument(
             "--train_spk2enroll",
             type=str_or_none,
@@ -133,43 +133,7 @@ class TargetSpeakerExtractionTask(AbsTask):
             help="Whether to load target-speaker for all speakers in each sample",
         )
         # inherited from EnhPreprocessor
-        group.add_argument(
-            "--rir_scp",
-            type=str_or_none,
-            default=None,
-            help="The file path of rir scp file.",
-        )
-        group.add_argument(
-            "--rir_apply_prob",
-            type=float,
-            default=1.0,
-            help="THe probability for applying RIR convolution.",
-        )
-        group.add_argument(
-            "--noise_scp",
-            type=str_or_none,
-            default=None,
-            help="The file path of noise scp file.",
-        )
-        group.add_argument(
-            "--noise_apply_prob",
-            type=float,
-            default=1.0,
-            help="The probability applying Noise adding.",
-        )
-        group.add_argument(
-            "--noise_db_range",
-            type=str,
-            default="13_15",
-            help="The range of signal-to-noise ratio (SNR) level in decibel.",
-        )
-        group.add_argument(
-            "--short_noise_thres",
-            type=float,
-            default=0.5,
-            help="If len(noise) / len(speech) is smaller than this threshold during "
-            "dynamic mixing, a warning will be displayed.",
-        )
+        cls.add_augmentation_arguments(parser)
         group.add_argument(
             "--speech_volume_normalize",
             type=str_or_none,

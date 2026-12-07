@@ -4,6 +4,7 @@
 
 Uses the standard-library's wave module to write the wav files
 """
+
 import re
 
 import numpy
@@ -46,7 +47,7 @@ def parse_sph_header(fh):
         line = line.decode("latin-1")
         try:
             key, format, value = line.split(None, 3)
-        except (ValueError, KeyError, TypeError) as err:
+        except (ValueError, KeyError, TypeError):
             pass
         else:
             key, format, value = line.split(None, 3)

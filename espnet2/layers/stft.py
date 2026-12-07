@@ -1,17 +1,12 @@
 from typing import Optional, Tuple, Union
 
-import librosa
-import numpy as np
 import torch
-from packaging.version import parse as V
 from torch_complex.tensor import ComplexTensor
 from typeguard import typechecked
 
 from espnet2.enh.layers.complex_utils import to_complex
 from espnet2.layers.inversible_interface import InversibleInterface
 from espnet2.legacy.nets.pytorch_backend.nets_utils import make_pad_mask
-
-is_torch_1_10_plus = V(torch.__version__) >= V("1.10.0")
 
 
 class Stft(torch.nn.Module, InversibleInterface):
@@ -85,70 +80,40 @@ class Stft(torch.nn.Module, InversibleInterface):
         else:
             window = None
 
-        # For the compatibility of ARM devices, which do not support
-        # torch.stft() due to the lack of MKL (on older pytorch versions),
-        # there is an alternative replacement implementation with librosa.
-        # Note: pytorch >= 1.10.0 now has native support for FFT and STFT
-        # on all cpu targets including ARM.
-        if input.is_cuda or torch.backends.mkl.is_available() or is_torch_1_10_plus:
-            stft_kwargs = dict(
-                n_fft=self.n_fft,
-                win_length=self.win_length,
-                hop_length=self.hop_length,
-                center=self.center,
-                window=window,
-                normalized=self.normalized,
-                onesided=self.onesided,
+        stft_kwargs = dict(
+            n_fft=self.n_fft,
+            win_length=self.win_length,
+            hop_length=self.hop_length,
+            center=self.center,
+            window=window,
+            normalized=self.normalized,
+            onesided=self.onesided,
+        )
+        stft_kwargs["return_complex"] = True
+        # NOTE(Jinchuan) CuFFT is not compatible with bfloat16
+        waveforms = input.float()
+        if self.center and ilens is not None and self.n_fft > 1:
+            pad = self.n_fft // 2
+            width = waveforms.size(1)
+            lengths = ilens.to(device=waveforms.device, dtype=torch.long)
+            if multi_channel:
+                lengths = lengths.repeat_interleave(waveforms.size(0) // bs)
+
+            # Match each utterance's singleton reflection, including when it
+            # ends less than one reflection window before the batch boundary.
+            # Keep the existing batch padding for rows too short to reflect.
+            boundaries = torch.where(
+                (lengths > pad) & (lengths < width), lengths, width
             )
-            stft_kwargs["return_complex"] = True
-            # NOTE(Jinchuan) CuFFT is not compatible with bfloat16
-            output = torch.stft(input.float(), **stft_kwargs)
-            output = torch.view_as_real(output).type(input.dtype)
-        else:
-            if self.training:
-                raise NotImplementedError(
-                    "stft is implemented with librosa on this device, which does not "
-                    "support the training mode."
-                )
-
-            # use stft_kwargs to flexibly control different PyTorch versions' kwargs
-            # note: librosa does not support a win_length that is < n_ftt
-            # but the window can be manually padded (see below).
-            stft_kwargs = dict(
-                n_fft=self.n_fft,
-                win_length=self.n_fft,
-                hop_length=self.hop_length,
-                center=self.center,
-                window=window,
-                pad_mode="reflect",
+            offsets = torch.arange(pad, device=waveforms.device)
+            padded = torch.nn.functional.pad(waveforms, (pad, pad), mode="reflect")
+            reflection = waveforms.gather(1, boundaries[:, None] - 2 - offsets)
+            waveforms = padded.scatter_(
+                1, pad + boundaries[:, None] + offsets, reflection
             )
-
-            if window is not None:
-                # pad the given window to n_fft
-                n_pad_left = (self.n_fft - window.shape[0]) // 2
-                n_pad_right = self.n_fft - window.shape[0] - n_pad_left
-                stft_kwargs["window"] = torch.cat(
-                    [torch.zeros(n_pad_left), window, torch.zeros(n_pad_right)], 0
-                ).numpy()
-            else:
-                win_length = (
-                    self.win_length if self.win_length is not None else self.n_fft
-                )
-                stft_kwargs["window"] = torch.ones(win_length)
-
-            output = []
-            # iterate over istances in a batch
-            for i, instance in enumerate(input):
-                stft = librosa.stft(input[i].numpy(), **stft_kwargs)
-                output.append(torch.tensor(np.stack([stft.real, stft.imag], -1)))
-            output = torch.stack(output, 0)
-            if not self.onesided:
-                len_conj = self.n_fft - output.shape[1]
-                conj = output[:, 1 : 1 + len_conj].flip(1)
-                conj[:, :, :, -1].data *= -1
-                output = torch.cat([output, conj], 1)
-            if self.normalized:
-                output = output * (stft_kwargs["window"].shape[0] ** (-0.5))
+            stft_kwargs["center"] = False
+        output = torch.stft(waveforms, **stft_kwargs)
+        output = torch.view_as_real(output).type(input.dtype)
 
         # output: (Batch, Freq, Frames, 2=real_imag)
         # -> (Batch, Frames, Freq, 2=real_imag)
