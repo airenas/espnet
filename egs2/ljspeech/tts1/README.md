@@ -48,6 +48,14 @@ checkpoint; `decode` runs stage 8; and `pack` runs stage 10. Decoding and
 packing default to `latest.pth`; select another checkpoint with, for example,
 `inference_model=train.total_count.ave.pth` once it exists.
 
+For a quick CPU listening check while training, run `make sample`. It generates
+the first five eval utterances using the latest saved checkpoint. Set
+`sample_count=10` or `inference_model=10epoch.pth` to change the selection
+size or checkpoint. WAV files go to
+`work_dir/exp/jets/samples/<checkpoint>-<sample_count>/wav`; different
+checkpoints get separate directories. The first checkpoint is saved after the
+first training epoch.
+
 The default work directory is `.data/jets`, with outputs in its `data`, `dump`,
 and `exp` directories. Choose a different `work_dir` for each experiment and
 pass it to every Make command. Paths must not contain whitespace. Defaults are

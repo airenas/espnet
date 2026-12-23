@@ -11,6 +11,7 @@ split_seed ?= 777
 f0min ?= 40
 f0max ?= 260
 inference_model ?= latest.pth
+sample_count ?= 5
 train_args ?=
 ##########################################
 jets_options = --tts_task gan_tts \
@@ -36,6 +37,7 @@ info:
 	@echo "f0min: $(f0min)"
 	@echo "f0max: $(f0max)"
 	@echo "inference_model: $(inference_model)"
+	@echo "sample_count: $(sample_count)"
 	@echo "train_args: $(train_args)"
 .PHONY: info
 ##########################################
@@ -60,10 +62,36 @@ decode:
 		--stage 8 --stop_stage 8 $(jets_options)
 .PHONY: decode
 
+sample:
+	@set -eu; \
+	case "$(sample_count)" in ''|*[!0-9]*) echo "sample_count must be a positive integer" >&2; exit 1 ;; esac; \
+	test "$(sample_count)" -gt 0 || { echo "sample_count must be positive" >&2; exit 1; }; \
+	text="$(work_dir)/dump/raw/eval1/text"; \
+	model="$(work_dir)/exp/jets/$(inference_model)"; \
+	test -s "$$text" || { echo "Evaluation text not found: $$text; run make prepare first" >&2; exit 1; }; \
+	test -f "$$model" || { echo "Checkpoint not found: $$model" >&2; exit 1; }; \
+	model=$$(readlink -f "$$model"); \
+	name=$$(basename "$$model" .pth); \
+	output="$(work_dir)/exp/jets/samples/$$name-$(sample_count)"; \
+	mkdir -p "$$output"; \
+	awk -v n="$(sample_count)" 'NR <= n { print $$1 }' "$$text" > "$$output/keys"; \
+	. ./path.sh; \
+	CUDA_VISIBLE_DEVICES="" python3 -m espnet2.bin.tts_inference \
+		--ngpu 0 --train_config "$(work_dir)/exp/jets/config.yaml" \
+		--model_file "$$model" --data_path_and_name_and_type "$$text,text,text" \
+		--key_file "$$output/keys" --output_dir "$$output"; \
+	echo "Samples: $$output/wav"
+.PHONY: sample
+
 pack:
 	work_dir="$(work_dir)" CUDA_VISIBLE_DEVICES="$(cuda)" ./run.sh \
 		--stage 10 --stop_stage 10 --skip_packing false $(jets_options)
 .PHONY: pack
+clean:
+	@echo -n "Are you sure to delete $(work_dir)/...? [y/N] " && read ans && [ $${ans:-N} = y ]
+	@echo -n "Are you REALLY sure to delete $(work_dir)/...? [y/N] " && read ans && [ $${ans:-N} = y ]
+	rm -rf $(work_dir)
+.PHONY: clean
 ##########################################
 .EXPORT_ALL_VARIABLES:
 
