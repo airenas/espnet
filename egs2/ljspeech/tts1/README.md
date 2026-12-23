@@ -13,6 +13,64 @@ See the following pages before asking the question:
 - [ESPnet2 Tutorial](https://espnet.github.io/espnet/espnet2_tutorial.html)
 - [ESPnet2 TTS FAQ](../../TEMPLATE/tts1/README.md#faq)
 
+## JETS with a Lina-prepared Lithuanian corpus
+
+The Makefile provides a separate single-speaker JETS workflow. Prepare a corpus
+with the Lina recipe and point `corpus_dir` to the directory containing:
+
+```text
+metadata.csv
+wavs/<utterance-id>.wav
+```
+
+Each UTF-8 metadata line must be `id|text|normalized text|phonemes`, with
+space-separated Lithuanian phonemes in the fourth field. Each ID must be unique
+and have a matching WAV. This workflow trains on those phonemes, not on the
+text fields; synthesis from ordinary text requires the same Lithuanian
+text-to-phoneme frontend used to prepare the corpus.
+
+From this recipe directory, on the training server:
+
+```sh
+make prepare corpus_dir=/path/to/lina/prepared/corpus
+make train
+make decode
+make pack
+```
+
+`prepare` creates reproducible train, dev, and eval splits, then runs stages
+2–6, including statistics collection. The default is 100 utterances each for
+dev and eval; set `test_count` and `split_seed` when preparing if needed.
+Splitting is by utterance, not by recording session.
+Existing different or incomplete splits are rejected: use a new `work_dir`
+for a different corpus or split. `train` runs stage 7 and resumes an existing
+checkpoint; `decode` runs stage 8; and `pack` runs stage 10. Decoding and
+packing default to `latest.pth`; select another checkpoint with, for example,
+`inference_model=train.total_count.ave.pth` once it exists.
+
+The default work directory is `.data/jets`, with outputs in its `data`, `dump`,
+and `exp` directories. Choose a different `work_dir` for each experiment and
+pass it to every Make command. Paths must not contain whitespace. Defaults are
+three GPUs (`cuda=0,1,2`, `ngpu=3`), 8 preprocessing jobs (`nj=8`), and a
+pitch range of 50–260 Hz (`f0min=50`, `f0max=260`). Check the pitch range
+against the speaker, and pass the same settings to preparation and training.
+The recipe converts audio to 22,050 Hz. Its JETS config was tested with 32 GB
+GPUs; if 20 GB GPUs run out of memory, use a smaller `batch_bins` via
+`train_args`, consistently for preparation and training. For example:
+
+```sh
+make prepare corpus_dir=/path/to/corpus work_dir=.data/my-jets \
+    f0min=40 f0max=240 train_args="--batch_bins 1000000"
+make train work_dir=.data/my-jets \
+    f0min=40 f0max=240 train_args="--batch_bins 1000000"
+make decode work_dir=.data/my-jets
+```
+
+Do not change the corpus, split, phoneme representation, pitch settings, or
+sample-rate configuration while resuming an existing experiment. Monitor
+`work_dir/exp/jets/train.log` and listen to held-out outputs before selecting a
+checkpoint. No separate vocoder or teacher-alignment model is needed.
+
 
 # FastSpeech2 XPU Shape-Bucketing (Inference Optimization)
 
